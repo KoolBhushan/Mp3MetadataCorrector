@@ -31,7 +31,7 @@ namespace Mp3MetadataCorrector.Services;
 public static class FileNameParser
 {
     private static readonly Regex TrackNumberPrefixRegex = new(
-        @"^(\d{1,3}[\s.\-_]+)+",
+        @"^(\d{1,4}\s*[\.\-_]+\s*|\d{2,4}\s+)",
         RegexOptions.Compiled);
 
     private static readonly Regex JunkSuffixRegex = new(
@@ -39,11 +39,11 @@ public static class FileNameParser
         RegexOptions.Compiled);
 
     private static readonly Regex QualityJunkRegex = new(
-        @"(?i)\[\s*(320|256|192|128)\s*k(bps)?\s*\]|\(\s*(320|256|192|128)\s*k(bps)?\s*\)",
+        @"(?i)\[\s*(320|256|192|128)\s*k(bps)?\s*\]|\(\s*(320|256|192|128)\s*k(bps)?\s*\)|[\-_]?\b(320|256|192|128)\s*k(b|bps)?\b",
         RegexOptions.Compiled);
 
     private static readonly Regex WebsiteTagsRegex = new(
-        @"(?i)(www\.[a-z0-9\-]+\.[a-z]+|\[[a-z0-9\-]+\.[a-z]+\])",
+        @"(?i)(www\.[a-z0-9\-]+\.[a-z]+|\[[a-z0-9\-]+\.[a-z]+\]|[\(\[]\s*[a-z0-9\-]+\.(com|in|org|net|me|co)\s*[\)\]]|\b[a-z0-9\-]+\.(com|in|org|net|me|co)\b|\b(pagalnew|pagalworld|pagalfree|djmaza|songspk|pendujatt|mr-jatt|mr-punjab|jattmate|djpunjab|mirchifun|hungama|wynk|gaana|saavn|raaga|webmusic|mp3mad)\b)",
         RegexOptions.Compiled);
 
     /// <summary>
@@ -77,7 +77,7 @@ public static class FileNameParser
         cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
 
         // Check if there is an "Artist - Title" separator
-        string[] separators = [" - ", " – ", " — "];
+        string[] separators = [" - ", " – ", " — ", " -", "- "];
         foreach (var sep in separators)
         {
             int sepIndex = cleaned.IndexOf(sep, StringComparison.Ordinal);
@@ -96,5 +96,20 @@ public static class FileNameParser
 
         // If no separator, the whole string is likely the title or query
         return (string.Empty, cleaned, cleaned);
+    }
+
+    /// <summary>
+    /// Strips known quality tags, website stamps, and common junk patterns from arbitrary text strings.
+    /// </summary>
+    /// <param name="text">The raw text to sanitize.</param>
+    /// <returns>A cleaned string with noise removed.</returns>
+    public static string SanitizeText(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        string cleaned = WebsiteTagsRegex.Replace(text, string.Empty);
+        cleaned = QualityJunkRegex.Replace(cleaned, string.Empty);
+        cleaned = JunkSuffixRegex.Replace(cleaned, string.Empty);
+        cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim(' ', '-', '–', '—', '.', ',');
+        return cleaned;
     }
 }

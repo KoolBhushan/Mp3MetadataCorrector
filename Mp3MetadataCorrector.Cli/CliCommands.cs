@@ -315,30 +315,76 @@ public static class CliCommands
             {
                 var existing = TagService.ReadMetadata(file);
 
-                // Determine query
-                string query;
-                if (!string.IsNullOrWhiteSpace(existing.Artist) && !string.IsNullOrWhiteSpace(existing.Title))
+                // Determine candidate queries to try in priority order
+                var parsed = FileNameParser.Parse(file);
+                var queriesToTry = new List<string>();
+
+                string cleanExistingArtist = FileNameParser.SanitizeText(existing.Artist ?? "");
+                string cleanExistingTitle = FileNameParser.SanitizeText(existing.Title ?? "");
+
+                // 1. Cleaned filename query (e.g. "Dhadak Dhadak Bunty Aur Babli", "8 Parche Baani Sandhu", "Aankhen Bandh Karke Aitraaz")
+                if (!string.IsNullOrWhiteSpace(parsed.CleanQuery))
                 {
-                    query = $"{existing.Artist} - {existing.Title}";
-                }
-                else
-                {
-                    var parsed = FileNameParser.Parse(file);
-                    query = !string.IsNullOrWhiteSpace(parsed.CleanQuery) ? parsed.CleanQuery : Path.GetFileNameWithoutExtension(file);
+                    queriesToTry.Add(parsed.CleanQuery);
                 }
 
-                if (!json) Console.WriteLine($"\n[Processing] '{Path.GetFileName(file)}' (Query: \"{query}\")...");
-
-                var searchResults = await SearchService.SearchAsync(query, provider);
-                if (searchResults.Count == 0)
+                // 2. Primary existing artist + title
+                string primaryArtist = cleanExistingArtist.Split(new[] { ',', '&', '/' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "";
+                if (!string.IsNullOrWhiteSpace(primaryArtist) && !string.IsNullOrWhiteSpace(cleanExistingTitle))
                 {
-                    if (!json) Console.WriteLine($"  [SKIP] No online metadata match found for '{query}'.");
-                    results.Add(new { file, status = "no_match_found", query });
+                    string primaryCombo = $"{primaryArtist} {cleanExistingTitle}";
+                    if (!queriesToTry.Contains(primaryCombo, StringComparer.OrdinalIgnoreCase))
+                        queriesToTry.Add(primaryCombo);
+                }
+
+                // 3. Full sanitized existing artist + title
+                if (!string.IsNullOrWhiteSpace(cleanExistingArtist) && !string.IsNullOrWhiteSpace(cleanExistingTitle))
+                {
+                    string fullCombo = $"{cleanExistingArtist} {cleanExistingTitle}";
+                    if (!queriesToTry.Contains(fullCombo, StringComparer.OrdinalIgnoreCase))
+                        queriesToTry.Add(fullCombo);
+                }
+
+                // 4. Parsed Title alone
+                if (!string.IsNullOrWhiteSpace(parsed.Title) && !queriesToTry.Contains(parsed.Title, StringComparer.OrdinalIgnoreCase))
+                {
+                    queriesToTry.Add(parsed.Title);
+                }
+
+                // 5. Existing Title alone
+                if (!string.IsNullOrWhiteSpace(cleanExistingTitle) && !queriesToTry.Contains(cleanExistingTitle, StringComparer.OrdinalIgnoreCase))
+                {
+                    queriesToTry.Add(cleanExistingTitle);
+                }
+
+                var allCandidates = new List<SearchResult>();
+                string usedQuery = queriesToTry.Count > 0 ? queriesToTry[0] : Path.GetFileNameWithoutExtension(file);
+
+                foreach (var q in queriesToTry)
+                {
+                    if (string.IsNullOrWhiteSpace(q)) continue;
+                    if (!json) Console.WriteLine($"\n[Processing] '{Path.GetFileName(file)}' (Query: \"{q}\")...");
+                    usedQuery = q;
+                    var resultsForQ = await SearchService.SearchAsync(q, provider);
+                    if (resultsForQ.Count > 0)
+                    {
+                        allCandidates.AddRange(resultsForQ);
+                        if (resultsForQ.Any(r => r.Source == "iTunes"))
+                            break;
+                    }
+                }
+
+                if (allCandidates.Count == 0)
+                {
+                    if (!json) Console.WriteLine($"  [SKIP] No online metadata match found for '{Path.GetFileName(file)}'.");
+                    results.Add(new { file, status = "no_match_found", query = usedQuery });
                     continue;
                 }
 
-                // Pick first high quality match
-                var best = searchResults[0];
+                // Pick best scored match
+                string scoreQuery = !string.IsNullOrWhiteSpace(parsed.CleanQuery) ? parsed.CleanQuery : usedQuery;
+                string fallbackTitle = !string.IsNullOrWhiteSpace(cleanExistingTitle) ? cleanExistingTitle : parsed.Title;
+                var best = SelectBestMatch(allCandidates, scoreQuery, fallbackTitle, cleanExistingArtist);
                 if (!json) Console.WriteLine($"  [MATCH] {best.Title} by {best.Artist} ({best.Album}) [{best.Source}]");
 
                 var updated = existing.Clone();
@@ -351,6 +397,16 @@ public static class CliCommands
                 if (best.TrackNumber.HasValue) updated.TrackNumber = best.TrackNumber;
                 if (best.TrackTotal.HasValue) updated.TrackTotal = best.TrackTotal;
                 if (best.DiscNumber.HasValue) updated.DiscNumber = best.DiscNumber;
+
+                // Clear promotional/pirated comments like "Download From PagalNew.com"
+                if (!string.IsNullOrWhiteSpace(updated.Comment) &&
+                    (updated.Comment.Contains("pagal", StringComparison.OrdinalIgnoreCase) ||
+                     updated.Comment.Contains("download", StringComparison.OrdinalIgnoreCase) ||
+                     updated.Comment.Contains(".com", StringComparison.OrdinalIgnoreCase) ||
+                     updated.Comment.Contains(".in", StringComparison.OrdinalIgnoreCase)))
+                {
+                    updated.Comment = string.Empty;
+                }
 
                 // Artwork
                 if (!noArt)
@@ -420,6 +476,104 @@ public static class CliCommands
         }
 
         return 0;
+    }
+
+    /// <summary>
+    /// Selects the best search result by scoring candidate tracks against the target query and metadata.
+    /// </summary>
+    private static SearchResult SelectBestMatch(IList<SearchResult> candidates, string query, string fallbackTitle, string fallbackArtist)
+    {
+        if (candidates == null || candidates.Count == 0)
+            throw new ArgumentException("Candidates list cannot be empty", nameof(candidates));
+
+        bool queryWantsLofi = query.Contains("lofi", StringComparison.OrdinalIgnoreCase) || query.Contains("lo-fi", StringComparison.OrdinalIgnoreCase);
+        bool queryWantsRemix = query.Contains("remix", StringComparison.OrdinalIgnoreCase);
+        bool queryWantsLive = query.Contains("live", StringComparison.OrdinalIgnoreCase);
+
+        SearchResult? best = null;
+        double bestScore = double.MinValue;
+
+        foreach (var c in candidates)
+        {
+            double score = 0.0;
+            string title = c.Title ?? "";
+            string artist = c.Artist ?? "";
+            string album = c.Album ?? "";
+
+            // Bonus for iTunes (high quality metadata and high-res art)
+            if (c.Source == "iTunes") score += 20.0;
+            if (!string.IsNullOrEmpty(c.HighResArtworkUrl)) score += 15.0;
+
+            // Title match bonus
+            if (!string.IsNullOrEmpty(fallbackTitle))
+            {
+                if (title.Equals(fallbackTitle, StringComparison.OrdinalIgnoreCase))
+                    score += 50.0;
+                else if (title.Contains(fallbackTitle, StringComparison.OrdinalIgnoreCase) || fallbackTitle.Contains(title, StringComparison.OrdinalIgnoreCase))
+                    score += 30.0;
+            }
+
+            // Word matching across Title, Album, and Artist
+            var words = query.Split(new[] { ' ', '-', ',', '&', '(', ')', '[', ']' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (var w in words)
+            {
+                if (w.Length <= 2) continue;
+                if (title.Contains(w, StringComparison.OrdinalIgnoreCase)) score += 10.0;
+                if (album.Contains(w, StringComparison.OrdinalIgnoreCase)) score += 14.0; // Album/Movie match is critical
+                if (artist.Contains(w, StringComparison.OrdinalIgnoreCase)) score += 8.0;
+            }
+
+            // Prefer Original Soundtracks / Original Albums
+            if (album.Contains("Original Motion Picture Soundtrack", StringComparison.OrdinalIgnoreCase) ||
+                album.Contains("Soundtrack", StringComparison.OrdinalIgnoreCase) ||
+                album.Contains("OST", StringComparison.OrdinalIgnoreCase))
+            {
+                score += 25.0;
+            }
+
+            // Penalties for unwanted remixes/lofi flips unless requested
+            if (!queryWantsLofi && (title.Contains("lofi", StringComparison.OrdinalIgnoreCase) ||
+                                    title.Contains("lo-fi", StringComparison.OrdinalIgnoreCase) ||
+                                    title.Contains("flip", StringComparison.OrdinalIgnoreCase) ||
+                                    title.Contains("slowed", StringComparison.OrdinalIgnoreCase) ||
+                                    title.Contains("reverb", StringComparison.OrdinalIgnoreCase) ||
+                                    album.Contains("lofi", StringComparison.OrdinalIgnoreCase)))
+            {
+                score -= 60.0;
+            }
+
+            if (!queryWantsRemix && (title.Contains("remix", StringComparison.OrdinalIgnoreCase) ||
+                                     album.Contains("remix", StringComparison.OrdinalIgnoreCase)))
+            {
+                score -= 30.0;
+            }
+
+            if (!queryWantsLive && title.Contains("live", StringComparison.OrdinalIgnoreCase))
+            {
+                score -= 20.0;
+            }
+
+            // Penalize karaoke or instrumental unless requested
+            if (!query.Contains("karaoke", StringComparison.OrdinalIgnoreCase) &&
+                (title.Contains("karaoke", StringComparison.OrdinalIgnoreCase) || album.Contains("karaoke", StringComparison.OrdinalIgnoreCase)))
+            {
+                score -= 80.0;
+            }
+
+            if (!query.Contains("instrumental", StringComparison.OrdinalIgnoreCase) &&
+                (title.Contains("instrumental", StringComparison.OrdinalIgnoreCase) || album.Contains("instrumental", StringComparison.OrdinalIgnoreCase)))
+            {
+                score -= 50.0;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = c;
+            }
+        }
+
+        return best ?? candidates[0];
     }
 
     /// <summary>

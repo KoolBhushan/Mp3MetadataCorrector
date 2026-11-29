@@ -137,6 +137,23 @@ mp3corrector auto-fix "01 - Queen - Bohemian Rhapsody (Official Video) [320kbps]
 mp3corrector download "https://www.youtube.com/watch?v=fJ9rUzIMcZQ" -o "D:\Music" --auto-fix --json
 ```
 
+### 📂 Automated Batch Folder Scripts
+
+The repository includes convenient scripts to scan and fix entire music libraries autonomously:
+
+#### Python Scanner (`correct_folder.py`)
+```bash
+# Correct all tracks in a folder
+python correct_folder.py "C:\Music\MyPlaylist"
+
+# Options: rename files cleanly, include subdirectories, or simulate
+python correct_folder.py "C:\Music" --rename --recursive --dry-run
+```
+
+#### Windows Batch File (`correct_folder.bat`)
+* **Drag & Drop**: Simply drag and drop any music folder directly onto `correct_folder.bat` in Windows Explorer!
+* **Command Line**: Run `correct_folder.bat "C:\Music\MyPlaylist"` or double-click to enter a folder path interactively.
+
 ---
 
 ## 🔄 Workflow Architecture
